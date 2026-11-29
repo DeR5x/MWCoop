@@ -73,7 +73,7 @@ namespace MWCoop
         class Lock { public int Owner = -1; public float Until, Seen; }
         class Machine
         {
-            public string Key, Name; public Transform Root; public List<Part> Parts = new List<Part>(); public Dictionary<string, Part> ByKey = new Dictionary<string, Part>(); public float OwnerUntil, NextFull;
+            public string Key, Name; public Transform Root; public List<Part> Parts = new List<Part>(); public Dictionary<string, Part> ByKey = new Dictionary<string, Part>(); public float OwnerUntil, NextFull, MirrorUntil;
             // machines a jeu
             public bool Lockable, Ventti; public Transform Center; public Lock L;
             public List<PlayMakerFSM> Fsms, Buttons; public List<Collider> Colliders;
@@ -293,7 +293,16 @@ namespace MWCoop
             foreach (Machine m in machines.Values)
             {
                 if (m.Root == null || m.Lockable) continue;
-                if (now - lastInput < 1f && Near(m)) m.OwnerUntil = now + 15f;   // il s'en sert
+                if (now - lastInput < 1f && Near(m))
+                {
+                    if (m.HeldFrom >= 0)
+                    {
+                        foreach (Part p in m.Parts) RestorePumpPart(p);
+                        ClearHeld(m);
+                        m.NextFull = 0f;
+                    }
+                    m.OwnerUntil = now + 15f;   // il s'en sert
+                }
                 if (now > m.OwnerUntil) continue;
                 bool full = now >= m.NextFull;
                 if (full) m.NextFull = now + 2f;
@@ -347,12 +356,23 @@ namespace MWCoop
                 foreach (Part p in m.Parts)
                 {
                     if (!p.Held || p.T == null) continue;
-                    if (now - p.HeldAt > 3f) { p.Held = false; p.Active = p.T.gameObject.activeSelf; p.Pos = p.T.localPosition; p.Rot = p.T.localRotation; p.Txt = p.Text != null ? p.Text.text : null; continue; }
+                    if (now - p.HeldAt > 3f) { RestorePumpPart(p); p.Held = false; continue; }
                     if (p.T.gameObject.activeSelf != p.HActive) p.T.gameObject.SetActive(p.HActive);
                     if (p.HPose) { p.T.localPosition = p.HPos; p.T.localRotation = p.HRot; }
                     if (p.Text != null && p.HTxt != null && p.Text.text != p.HTxt) p.Text.text = p.HTxt;
                 }
             }
+        }
+
+        static void RestorePumpPart(Part p)
+        {
+            if (!p.Held || p.T == null) return;
+            if (p.T.gameObject.activeSelf == p.HActive) p.T.gameObject.SetActive(p.SActive);
+            if (p.HPose && p.T.localPosition == p.HPos && p.T.localRotation == p.HRot)
+            { p.T.localPosition = p.SPos; p.T.localRotation = p.SRot; }
+            if (p.Text != null && p.Text.text == p.HTxt) p.Text.text = p.STxt;
+            p.HPose = false;
+            p.HTxt = null;
         }
 
         // Drapeaux d'une piece : 1 active, 2 pose, 4 texte, 8 materiau, 16 texture, 32 camera (64 allumee),
@@ -369,8 +389,18 @@ namespace MWCoop
             // Machine a jeu : seulement ce qu'envoie celui qui la tient (un envoi en retard de l'ancien ne compte pas).
             bool take = m == null || !m.Lockable || !m.Spectating || who == m.L.Owner;
             // Pompe dont le joueur d'ici se sert lui-meme (clic ou code dans les 15 s) : sa logique l'emporte ici.
-            if (m != null && !m.Lockable && now0 < m.OwnerUntil) take = false;
-            if (take && m != null && m.Lockable && m.HeldFrom != who) { ClearHeld(m); m.HeldFrom = who; }
+            if (m != null && !m.Lockable)
+            {
+                // Les lots de l'ecran doivent tous venir de la meme transaction.
+                if (now0 < m.OwnerUntil || now0 < m.MirrorUntil && m.HeldFrom != who) take = false;
+                if (take) m.MirrorUntil = now0 + 3f;
+            }
+            if (take && m != null && m.HeldFrom != who)
+            {
+                if (!m.Lockable) foreach (Part part in m.Parts) RestorePumpPart(part);
+                ClearHeld(m);
+                m.HeldFrom = who;
+            }
             float now = Time.realtimeSinceStartup;
             while (r.More)
             {
@@ -391,6 +421,13 @@ namespace MWCoop
                 }
                 Part p;
                 if (!take || m == null || !m.ByKey.TryGetValue(pk, out p) || p.T == null) continue;
+                if (!m.Lockable && !p.Held)
+                {
+                    p.SActive = p.T.gameObject.activeSelf;
+                    p.SPos = p.T.localPosition;
+                    p.SRot = p.T.localRotation;
+                    p.STxt = p.Text != null ? p.Text.text : null;
+                }
                 p.Held = true; p.HeldAt = now; p.HActive = (fl & 1) != 0;
                 if ((fl & 2) != 0) { p.HPose = true; p.HPos = pos; p.HRot = rot; }
                 if (txt != null) p.HTxt = txt;

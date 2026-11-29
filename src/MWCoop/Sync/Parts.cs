@@ -59,7 +59,7 @@ namespace MWCoop
         // du moteur sur la caisse), chaque maillon avec son rang parmi ses freres du meme nom (BoltPM#3), puis
         // son premier enfant (bolt3). L'ancienne cle (premier enfant seul) confondait les deux vis de reglage
         // de la cremaillere, ou la vis de vidange et la premiere vis du carter.
-        class Bolt { public PlayMakerFSM F; public string Key; }
+        class Bolt { public PlayMakerFSM F; public string Key; public FsmGameObject Part; public FsmInt Tightness; }
         static readonly HashSet<PlayMakerFSM> screws = new HashSet<PlayMakerFSM>();
         static readonly List<Bolt> bolts = new List<Bolt>();
 
@@ -148,7 +148,8 @@ namespace MWCoop
         {
             FsmState st = f.Fsm.GetState("Screw");
             if (st == null || !st.IsInitialized) return false;
-            var b = new Bolt { F = f, Key = BoltKey(f, f.FsmVariables.GetFsmGameObject("ThisPart").Value) };
+            FsmGameObject part = f.FsmVariables.GetFsmGameObject("ThisPart");
+            var b = new Bolt { F = f, Key = BoltKey(f, part.Value), Part = part, Tightness = f.FsmVariables.GetFsmInt("BoltTightness") };
             if (!Inject(st, new BoltHook { B = b })) return false;
             screws.Add(f);
             bolts.Add(b);
@@ -185,10 +186,10 @@ namespace MWCoop
         static void OnLocalBolt(Bolt b)
         {
             if (!Session.Active || Time.realtimeSinceStartup - loadedAt < 20f) return;
-            string part = PartKey(b.F.FsmVariables.GetFsmGameObject("ThisPart").Value);
+            string part = PartKey(b.Part.Value);
             if (part.Length == 0) return;
             Touch(H(part + "|" + b.Key));
-            int target = b.F.FsmVariables.GetFsmInt("BoltTightness").Value + b.F.FsmVariables.GetFsmInt("ScrewInt").Value;
+            int target = b.Tightness.Value + b.F.FsmVariables.GetFsmInt("ScrewInt").Value;
             Session.SendAll(new NetWriter(Msg.Bolt).U8(Session.LocalId).Str(part).Str(b.Key).U8(Mathf.Clamp(target, 0, 255)), true);
         }
 
@@ -218,6 +219,13 @@ namespace MWCoop
             return false;
         }
 
+        static bool BoltPending(Bolt bolt, string part)
+        {
+            foreach (PendingBolt pending in pendingBolts)
+                if (pending != null && pending.Part == part && (pending.Key == bolt.Key || SameTail(pending.Key, bolt.Key))) return true;
+            return false;
+        }
+
         // Cle prise a l'accrochage de la vis : une vis d'un sous-objet que le montage deplace (biellettes de la cremaillere VIN2091 :
         // sous la piece libre, sous la voiture une fois montee -- TieRodFL/tierod_left) a « tierod_left/BoltPM#1/bolt4 » chez l'un
         // et « CORRIS/.../TieRodFL/tierod_left/BoltPM#1/bolt4 » chez l'autre, selon le moment ou chacun l'a vue (dossier #45,
@@ -234,7 +242,7 @@ namespace MWCoop
                 if (b.F == null) continue;
                 bool exact = b.Key == key;
                 if (!exact && (boltLoose == 0 || !SameTail(b.Key, key))) continue;
-                if (PartKey(b.F.FsmVariables.GetFsmGameObject("ThisPart").Value) != part) continue;
+                if (PartKey(b.Part.Value) != part) continue;
                 if (exact) return b;
                 tail = b; tails++;
             }
@@ -243,7 +251,8 @@ namespace MWCoop
         static bool SameTail(string a, string b)
         {
             string shortK = a.Length <= b.Length ? a : b, longK = a.Length <= b.Length ? b : a;
-            return shortK.IndexOf('/') > 0 && longK.Length > shortK.Length && longK.EndsWith("/" + shortK, System.StringComparison.Ordinal);
+            int prefix = longK.Length - shortK.Length;
+            return prefix > 0 && longK[prefix - 1] == '/' && shortK.IndexOf('/') > 0 && longK.EndsWith(shortK, System.StringComparison.Ordinal);
         }
 
         static bool ApplyBolt(int who, string part, string key, int target, bool last)
@@ -256,12 +265,16 @@ namespace MWCoop
                 if (last) Log.Warn("vis " + part + "/" + key + (b == null ? " introuvable ici (piece pas montee ici ?)" : " inactive ici (detecteur du point pas atteint ?)"));
                 return false;
             }
-            FsmInt t = b.F.FsmVariables.GetFsmInt("BoltTightness");
+            FsmInt t = b.Tightness;
             applying = true; Replay.Depth++;
             try
             {
                 for (int guard = 0; t.Value != target && guard < 10; guard++)
-                    b.F.SendEvent(t.Value < target ? "TIGHTEN" : "UNTIGHTEN");
+                {
+                    int before = t.Value;
+                    b.F.SendEvent(before < target ? "TIGHTEN" : "UNTIGHTEN");
+                    if (t.Value == before) break;   // automate occupe : reprendre au prochain essai
+                }
             }
             finally { applying = false; Replay.Depth--; }
             if (t.Value != target)
@@ -270,21 +283,21 @@ namespace MWCoop
                 return false;   // (automate occupe : en attente, reessayee -- relecture du 15/10)
             }
             Log.Info("vis " + part + "/" + key + " = " + target + " (joueur #" + who + ")");
-            SyncTightness(part);
+            Touch(H(part + "|" + b.Key));   // le controle utilise la cle locale, meme si la reception a trouve la vis par son suffixe
+            if (!part.StartsWith("p:")) SyncTightness(b.Part.Value);
             return true;
         }
 
         // Serrage de la piece = somme de ses vis (le jeu l'additionne cran par cran ; recu en absolu au montage du moteur, les
         // vis rejouees ensuite le comptaient deux fois : piece indemontable chez le receveur -- relecture du 15/10).
-        static void SyncTightness(string partKey)
+        static void SyncTightness(GameObject part)
         {
-            GameObject part = partKey.StartsWith("p:") ? null : FindByIdCached(partKey);
             PlayMakerFSM data = part != null ? Game.FsmOn(part, "Data") : null;
             FsmFloat tf = data != null ? data.FsmVariables.FindFsmFloat("Tightness") : null;
             if (tf == null) return;
             float sum = 0f; int n = 0;
             foreach (Bolt b in bolts)
-                if (b.F != null && PartKey(b.F.FsmVariables.GetFsmGameObject("ThisPart").Value) == partKey) { sum += b.F.FsmVariables.GetFsmInt("BoltTightness").Value; n++; }
+                if (b.F != null && b.Part.Value == part) { sum += b.Tightness.Value; n++; }
             if (n > 0 && Mathf.Abs(tf.Value - sum) > 0.01f) tf.Value = sum;
         }
 
@@ -318,6 +331,8 @@ namespace MWCoop
             points.Clear();
             hooked.Clear();
             waiting.Clear(); waitingSet.Clear(); fresh.Clear(); pendingBolts.Clear();
+            pendingParts.Clear(); nextPartRetry = 0f;
+            mounting.Clear(); mountingAt.Clear();
             nextDigest = 0f; touched.Clear(); asked.Clear(); pointsByHash = null; boltsByHash = null; mscPointsByHash = null; ecartDone = false;   // (controle periodique)
             MscReset();
             idMap.Clear(); idMapAt = -100;
@@ -339,6 +354,7 @@ namespace MWCoop
             float now = Time.realtimeSinceStartup;
             if (now >= nextWaiting) { nextWaiting = now + 0.25f; CheckWaiting(); }
             if (fresh.Count > 0) CheckFresh(now);
+            if (pendingParts.Count > 0 && now >= nextPartRetry) RetryParts(now);
             if (pendingBolts.Count > 0) RetryBolts(now);
             if (Game.Msc) MscTick();   // (demontages « echange » faits ici : envoyes avec la cle de la nouvelle piece libre)
             if (mounting.Count > 0) CheckMounting(now);
@@ -477,7 +493,7 @@ namespace MWCoop
         static float Age(uint h, float now) { float t; return touched.TryGetValue(h, out t) ? now - t : 1e6f; }
         const float Never = 9e5f;
         static bool Recent(uint h, float now) { float t; return touched.TryGetValue(h, out t) && now - t < 6f; }
-        static string BoltKeyOf(Bolt b) { return PartKey(b.F.FsmVariables.GetFsmGameObject("ThisPart").Value) + "|" + b.Key; }
+        static string BoltKeyOf(Bolt b) { return PartKey(b.Part.Value) + "|" + b.Key; }
         static void HashMaps()
         {
             if (pointsByHash == null || pointsByHashN != points.Count)
@@ -522,7 +538,7 @@ namespace MWCoop
             foreach (KeyValuePair<string, Point> kv in points)
             {
                 Point p = kv.Value;
-                if (p.Fsm == null || !p.Fsm.gameObject.activeInHierarchy) continue;
+                if (p.Fsm == null || !p.Fsm.gameObject.activeInHierarchy || pendingParts.ContainsKey(p.Key)) continue;
                 GameObject part = p.Fsm.FsmVariables.GetFsmGameObject("ActivePart").Value;
                 string id = Holds(p.Fsm, part) ? IdOf(part) : "";
                 if (w == null) { w = new NetWriter(Msg.Job).U8(Session.LocalId).Str("@pieces").U8(0); n = 0; }
@@ -536,10 +552,11 @@ namespace MWCoop
             foreach (Bolt b in bolts)
             {
                 if (b.F == null || !b.F.gameObject.activeInHierarchy) continue;
-                FsmInt t = b.F.FsmVariables.FindFsmInt("BoltTightness"); if (t == null) continue;
+                string part = PartKey(b.Part.Value);
+                if (part.Length == 0 || BoltPending(b, part)) continue;
                 if (w == null) { w = new NetWriter(Msg.Job).U8(Session.LocalId).Str("@pieces").U8(1); n = 0; }
-                uint hb = H(BoltKeyOf(b));
-                w.I32((int)hb).U8(Mathf.Clamp(t.Value, 0, 255)).F32(Age(hb, now)); n++; totalB++;
+                uint hb = H(part + "|" + b.Key);
+                w.I32((int)hb).U8(Mathf.Clamp(b.Tightness.Value, 0, 255)).F32(Age(hb, now)); n++; totalB++;
                 if (n >= 100) { Session.SendAll(w, true); w = null; }
             }
             if (w != null) Session.SendAll(w, true);
@@ -580,7 +597,7 @@ namespace MWCoop
                 foreach (var row in rows)
                 {
                     Point q;
-                    if (!pointsByHash.TryGetValue(row.Key, out q) || q.Fsm == null || Recent(row.Key, now) || !q.Fsm.gameObject.activeInHierarchy) continue;
+                    if (!pointsByHash.TryGetValue(row.Key, out q) || q.Fsm == null || Recent(row.Key, now) || pendingParts.ContainsKey(q.Key) || !q.Fsm.gameObject.activeInHierarchy) continue;
                     GameObject qp = q.Fsm.FsmVariables.GetFsmGameObject("ActivePart").Value;
                     if (!Holds(q.Fsm, qp) || IdOf(qp) == row.Value.Key || mounting.ContainsKey(qp) || PendingReinstall(qp)) continue;
                     if (!(Age(row.Key, now) + 0.5f < row.Value.Value && row.Value.Value > 0f)) would++;
@@ -591,7 +608,7 @@ namespace MWCoop
                     uint h = row.Key; string id = row.Value.Key; float hostAge = row.Value.Value;
                     Point p;
                     if (!pointsByHash.TryGetValue(h, out p) || p.Fsm == null) { unknown++; continue; }
-                    if (Recent(h, now) || !p.Fsm.gameObject.activeInHierarchy) continue;
+                    if (Recent(h, now) || pendingParts.ContainsKey(p.Key) || !p.Fsm.gameObject.activeInHierarchy) continue;
                     GameObject part = p.Fsm.FsmVariables.GetFsmGameObject("ActivePart").Value;
                     bool isIn = Holds(p.Fsm, part);
                     string mine = isIn ? IdOf(part) : "";
@@ -624,9 +641,10 @@ namespace MWCoop
                     Bolt b;
                     if (!boltsByHash.TryGetValue(h, out b) || b.F == null) { unknown++; continue; }
                     if (Recent(h, now) || !b.F.gameObject.activeInHierarchy) continue;
-                    FsmInt t = b.F.FsmVariables.FindFsmInt("BoltTightness");
-                    if (t == null || t.Value == target) continue;
-                    string part = PartKey(b.F.FsmVariables.GetFsmGameObject("ThisPart").Value);
+                    FsmInt t = b.Tightness;
+                    if (t.Value == target) continue;
+                    string part = PartKey(b.Part.Value);
+                    if (part.Length == 0 || BoltPending(b, part)) continue;
                     if (Age(h, now) + 0.5f < hostAge && hostAge > 0f)
                     {
                         Session.SendAll(new NetWriter(Msg.Bolt).U8(Session.LocalId).Str(part).Str(b.Key).U8(Mathf.Clamp(t.Value, 0, 255)), true);
@@ -852,10 +870,12 @@ namespace MWCoop
                 Reinstall r = reinstall[i];
                 if (now < r.At) continue;
                 reinstall.RemoveAt(i);
-                if (r.Part == null || r.Point == null || r.Point.Fsm == null || Holds(r.Point.Fsm, r.Part)) continue;
+                if (r.Part == null || r.Point == null || r.Point.Fsm == null) continue;
+                FsmGameObject active = r.Point.Fsm.FsmVariables.GetFsmGameObject("ActivePart");
+                if (Holds(r.Point.Fsm, active.Value)) continue;
                 PlayMakerFSM data = Game.FsmOn(r.Part, "Data");
                 if (data == null) continue;
-                r.Point.Fsm.FsmVariables.GetFsmGameObject("ActivePart").Value = r.Part;
+                active.Value = r.Part;
                 applying = true; Replay.Depth++;
                 try
                 {
@@ -880,7 +900,6 @@ namespace MWCoop
             if (!Session.Active || Time.realtimeSinceStartup - loadedAt < 20f) return;   // chargement : chacun le sien
             string id = IdOf(part);
             if (id.Length == 0) { Log.Warn("piece sans ID sur " + p.Key); return; }
-            Touch(H(p.Key));
             int flags = breakoff ? 1 : 0;
             if (breakoff && Config.GetInt("Test", "CasseSansGarde", 0) == 0)   // ([Test] CasseSansGarde=1 : envoyee quand meme, pour eprouver le refus de l'hote)
             {
@@ -902,6 +921,8 @@ namespace MWCoop
                 { QueueReinstall(p, part, id, "plus de " + limit + " casses en " + window.ToString("F0") + " s" + (crash ? " malgre le choc" : "")); return; }
                 if (crash) flags |= 2;   // (rafale d'accident : l'hote admet le meme quota -- OnMessage)
             }
+            pendingParts.Remove(p.Key);
+            Touch(H(p.Key));
             PlayMakerFSM data = Game.FsmOn(part, "Data");
             FsmInt aid = data != null ? data.FsmVariables.FindFsmInt("AssemblyID") : null;
             Log.Info((install ? "montage : " : breakoff ? "casse : " : "demontage : ") + id + " sur " + p.Key + ((flags & 2) != 0 ? " (choc il y a " + CarHits.ImpactAgo(VehicleSync.CarRoot(p.Fsm.transform)).ToString("F1") + " s)" : ""));
@@ -918,7 +939,42 @@ namespace MWCoop
                 .Vec(pt.InverseTransformPoint(part.transform.position)).Quat(Quaternion.Inverse(pt.rotation) * part.transform.rotation)
                 .F32(tf != null ? tf.Value : -1f).U8(flags), true);
             if (install) { mounting[part] = Time.realtimeSinceStartup + 1f; mountingAt[part] = pt; }
-            else Props.SettleHere(part);   // (ses poses de chute partent aux autres, comme un objet lache de la main)
+            else
+            {
+                mounting.Remove(part); mountingAt.Remove(part);
+                Props.SettleHere(part);   // (ses poses de chute partent aux autres, comme un objet lache de la main)
+            }
+        }
+
+        class PendingPart
+        {
+            public int Who, Assembly, Flags;
+            public string Key, Id;
+            public bool Install, Relative;
+            public Vector3 Pos, LocalPos;
+            public Quaternion Rot, LocalRot;
+            public float Tightness, Until;
+        }
+        static readonly Dictionary<string, PendingPart> pendingParts = new Dictionary<string, PendingPart>();
+        static readonly List<string> finishedParts = new List<string>();
+        static float nextPartRetry;
+
+        static void RetryParts(float now)
+        {
+            nextPartRetry = now + 0.25f;
+            foreach (PendingPart pending in pendingParts.Values)
+            {
+                Point point;
+                points.TryGetValue(pending.Key, out point);
+                if (ApplyPart(pending, point)) finishedParts.Add(pending.Key);
+                else if (now >= pending.Until)
+                {
+                    Log.Warn("piece " + pending.Id + " / point " + pending.Key + " introuvable ou inactif ici");
+                    finishedParts.Add(pending.Key);
+                }
+            }
+            foreach (string key in finishedParts) pendingParts.Remove(key);
+            finishedParts.Clear();
         }
 
         public static void OnMessage(Peer from, NetReader r)
@@ -936,16 +992,17 @@ namespace MWCoop
             Quaternion lrot = rel ? r.Quat() : Quaternion.identity;
             float tight = r.More ? r.F32() : -1f;
             int flags = r.More ? r.U8() : 0;
+            if (rel && lpos.sqrMagnitude > 9f) { Log.Warn("piece " + id + " sur " + key + " : pose a " + lpos.magnitude.ToString("F1") + " m du point, ignoree"); return; }
             bool breakoff = (flags & 1) != 0, crash = (flags & 2) != 0;
             Point p;
             if (!points.TryGetValue(key, out p) || p.Fsm == null) { Scan(); points.TryGetValue(key, out p); }
-            Touch(H(key));
             if (Session.IsHost)
             {
                 // Casse venue d'un invite : seulement s'il fait autorite sur la voiture, jamais d'un point a attache incassable
                 // (physique emballee chez lui), et 3 par seconde au plus -- 8 en 2 s s'il annonce un choc (voir OnLocal).
-                if (breakoff && p != null && p.Fsm != null)
+                if (breakoff)
                 {
+                    if (p == null || p.Fsm == null) return;
                     Transform car = VehicleSync.CarRoot(p.Fsm.transform);
                     Rigidbody cb = car != null ? car.GetComponent<Rigidbody>() : null;
                     if (cb != null && VehicleSync.Authority(cb) != who) { Log.Warn("piece " + id + " cassee de " + key + " par #" + who + " sans autorite sur la voiture : ignoree"); return; }
@@ -957,22 +1014,45 @@ namespace MWCoop
                     { Log.Warn("piece " + id + " cassee de " + key + " par #" + who + " : plus de " + limit + " casses en " + window.ToString("F0") + " s, ignoree"); return; }
                 }
                 var bw = new NetWriter(Msg.Part).U8(who).Bool(install).Str(key).Str(id).I32(aid).Vec(pos).Quat(rot);
-                if (rel) bw.Vec(lpos).Quat(lrot);
-                if (rel && tight >= 0f) bw.F32(tight).U8(flags);
+                if (rel) bw.Vec(lpos).Quat(lrot).F32(tight).U8(flags);
                 Session.Broadcast(bw, true, who);
             }
-            if (rel && lpos.magnitude > 3f) { Log.Warn("piece " + id + " sur " + key + " : pose a " + lpos.magnitude.ToString("F1") + " m du point, ignoree"); return; }
-            GameObject part = FindByIdCached(id);
-            if (part == null) part = FindById(id);   // (achetee depuis le dernier releve des ID)
-            if (p == null || part == null) { Log.Warn("piece " + id + " / point " + key + " introuvable ici"); return; }
-            // L'etat recu de l'autorite prime sur une remise en attente ici (casse locale puis vraie casse ou demontage recus :
-            // sans cela, la piece revenait ici 1 s plus tard et manquait chez lui).
+            Touch(H(key));
+            PendingPart earlier;
+            bool keepEarlier = !install && pendingParts.TryGetValue(key, out earlier) && earlier.Install && earlier.Id != id;
+            if (!keepEarlier) pendingParts.Remove(key);
+            var change = new PendingPart { Who = who, Key = key, Id = id, Install = install, Assembly = aid, Flags = flags,
+                Pos = pos, Rot = rot, Relative = rel, LocalPos = lpos, LocalRot = lrot, Tightness = tight, Until = Time.realtimeSinceStartup + 15f };
+            if (!ApplyPart(change, p) && !keepEarlier)
+            {
+                pendingParts[key] = change;
+                SoonScan();
+            }
+        }
+
+        static bool ApplyPart(PendingPart change, Point p)
+        {
+            if (p == null || p.Fsm == null || !p.Fsm.isActiveAndEnabled) return false;
+            string id = change.Id, key = change.Key;
+            int who = change.Who;
+            bool install = change.Install;
+            FsmGameObject active = p.Fsm.FsmVariables.GetFsmGameObject("ActivePart");
+            GameObject current = Holds(p.Fsm, active.Value) ? active.Value : null;
+            // Un demontage recu peut arriver apres la casse locale qu'il confirme.
             for (int i = reinstall.Count - 1; i >= 0; i--)
-                if (reinstall[i].Part == part) { reinstall.RemoveAt(i); Log.Info("piece " + id + " : remise annulee, etat recu du joueur #" + who); }
+                if (IdOf(reinstall[i].Part) == id) reinstall.RemoveAt(i);
+            if (!install && (current == null || IdOf(current) != id)) return true;
+            GameObject part = current != null && IdOf(current) == id ? current : FindByIdCached(id);
+            if (part == null) return false;
             PlayMakerFSM data = Game.FsmOn(part, "Data");
-            bool isIn = Holds(p.Fsm, part);
-            if (install == isIn) { Log.Info("piece " + id + " deja " + (isIn ? "montee" : "demontee")); return; }
-            p.Fsm.FsmVariables.GetFsmGameObject("ActivePart").Value = part;
+            if (data == null) return false;
+            if (install && current == part) return true;
+            if (install && current != null)
+            {
+                ReplayRemove(p, current, IdOf(current), who, "point occupe avant un montage recu");
+                if (Holds(p.Fsm, current)) return false;
+            }
+            active.Value = part;
             VehicleSync.CalmAfterPart(p.Fsm.transform);
             Trace.Watch(p.Fsm, "point " + key, 8f);
             Trace.Watch(data, "piece " + id, 8f);
@@ -982,18 +1062,18 @@ namespace MWCoop
                 if (install)
                 {
                     FsmInt a = data.FsmVariables.FindFsmInt("AssemblyID");
-                    if (a != null) a.Value = aid;
+                    if (a != null) a.Value = change.Assembly;
                     // La piece exactement ou le joueur l'a posee (le jeu la fixe la ou elle est) -- par rapport au point de
                     // montage d'ici quand l'envoi le donne (voiture d'ici un peu ailleurs que celle de l'autre).
-                    if (rel) { Transform pt = p.Fsm.transform; part.transform.position = pt.TransformPoint(lpos); part.transform.rotation = pt.rotation * lrot; }
-                    else { part.transform.position = pos; part.transform.rotation = rot; }
+                    if (change.Relative) { Transform pt = p.Fsm.transform; part.transform.position = pt.TransformPoint(change.LocalPos); part.transform.rotation = pt.rotation * change.LocalRot; }
+                    else { part.transform.position = change.Pos; part.transform.rotation = change.Rot; }
                     // Moteur (VINP_Block) : le jeu le pose sur son point quand ses vis le tiennent (Tightness >= 1, etat Bolted),
                     // pendu au palan. Ici ses vis n'ont pas forcement suivi (actives seulement a 5 cm de leur detecteur) :
                     // avec Tightness 0, INSTALL le ferait retirer aussitot (Tightness? -> Unbolted -> Remove). On lui donne
                     // le serrage de l'envoyeur. Et s'il pend a un palan ici (joint fixe, crochet rejoue par Garage), le joint
                     // saute avant que le jeu retire son corps -- comme l'etat State 2 du crochet.
-                    FsmFloat tf = tight >= 0f ? data.FsmVariables.FindFsmFloat("Tightness") : null;
-                    if (tf != null && tf.Value < tight) tf.Value = tight;
+                    FsmFloat tf = change.Tightness >= 0f ? data.FsmVariables.FindFsmFloat("Tightness") : null;
+                    if (tf != null && tf.Value < change.Tightness) tf.Value = change.Tightness;
                     FixedJoint fj = part.GetComponent<FixedJoint>();
                     if (fj != null) Object.Destroy(fj);
                     Props.ReleaseRemote(part);   // (tenue par lui ici : plus cinematique avant le joint du jeu)
@@ -1001,19 +1081,26 @@ namespace MWCoop
                     data.SendEvent("INSTALL");
                     Game.SetState(p.Fsm, "Install 2");
                 }
-                else Game.SetState(p.Fsm, "Remove part");
+                else
+                {
+                    mounting.Remove(part); mountingAt.Remove(part);
+                    Game.SetState(p.Fsm, "Remove part");
+                }
             }
             finally { applying = false; Replay.Depth--; }
             if (install) Freshen(part, p.Fsm, id);   // ses vis, avant les tours de cle de l'autre
             else Props.HoldFromRemote(part, who);   // (tenue le temps que ses poses de chute arrivent : pas ejectee par la physique d'ici)
-            Log.Info("piece " + id + (install ? " montee sur " : breakoff ? " cassee de " : " demontee de ") + key + " (joueur #" + who + ")" + (install ? " [parent " + (part.transform.parent != null ? part.transform.parent.name : "aucun") + ", local " + part.transform.localPosition.ToString("F2") + "]" : ""));
+            Log.Info("piece " + id + (install ? " montee sur " : (change.Flags & 1) != 0 ? " cassee de " : " demontee de ") + key + " (joueur #" + who + ")" + (install ? " [parent " + (part.transform.parent != null ? part.transform.parent.name : "aucun") + ", local " + part.transform.localPosition.ToString("F2") + "]" : ""));
             Garage.RescanSoon();   // (ses toles changent de groupe : voiture <-> pieces detachees)
+            Touch(H(key));
+            return true;
         }
 
         // Montee = le point de montage la tient (sa variable Installed + ActivePart). La variable
         // Installed de la piece elle-meme n'est pas tenue a jour par toutes les pieces.
         static bool Holds(PlayMakerFSM point, GameObject part)
         {
+            if (point == null || part == null) return false;
             FsmBool inst = point.FsmVariables.FindFsmBool("Installed");
             return inst != null && inst.Value && point.FsmVariables.GetFsmGameObject("ActivePart").Value == part;
         }

@@ -401,6 +401,7 @@ namespace MWCoop
             cars.Clear(); under.Clear(); byNet.Clear(); netKeys.Clear(); missingLogged.Clear(); proposedAt.Clear(); proposalLog.Clear(); nextPropose = 0;
             scanned = false; tableSeen = false; inCarWas = false; curVehicle = null; curVehicleLooked = false;
             LocalDriving = -1; owned = -1; idling = -1; moving = null; bumped = -1;
+            hotCar = null;
             // (audit MSC 02/11 : attelages, remorques envoyees et voiture poussee gardaient les rangs de la partie d'avant -- retour au
             // menu puis Continuer dans la meme session : « attelage : ... rendue » et « attelage defait » sur la voiture qui porte ce
             // rang dans la nouvelle liste, et une voiture moteur tournant prise pour la voiture poussee)
@@ -408,6 +409,13 @@ namespace MWCoop
             drivingSince = -10f; dupWho = -1;
             scanAt = PlayerSync.InGame ? Time.realtimeSinceStartup + 3f : -1;
             tStep = 0; tRec = 0;
+        }
+
+        internal static void ForgetPlayer(PlayerInfo player)
+        {
+            foreach (Car c in cars)
+                if (c.TsFrom == player.Id) c.TsFrom = -1;
+            if (player.Id >= 0 && player.Id < clockSet.Length) clockSet[player.Id] = false;
         }
 
         // ---------------------------------------------------------------- quelles voitures
@@ -1581,33 +1589,37 @@ namespace MWCoop
         }
 
         // Celui qui mene : etat des emetteurs et des roues, envoye 4 fois/s, et des qu'il change (10 fois/s au plus).
+        static readonly int[] fxSkid = new int[8], fxSmoke = new int[8];
+        static readonly List<Fx> fxOn = new List<Fx>(40);
         static void FxTick(Car c, float now)
         {
             if (c.Body == null || c.Net < 0 || !Session.Active || Session.RemoteCount == 0) return;
             if (now >= c.FxScanAt) FxScan(c, now);
             if (now < testFxUntil)
                 foreach (Fx f in c.Fx) if (f.E != null && f.Go.activeInHierarchy) { f.E.emit = true; f.E.minEmission = 20f; f.E.maxEmission = 40f; }
+            if (now < c.FxSendAt - 0.15f) return;
             int nw = Mathf.Min(c.Wheels.Length, 8);
-            var skid = new int[nw]; var smoke = new int[nw];
             int sig = nw;
-            for (int i = 0; i < nw; i++) { WheelSkid(c.Wheels[i], out skid[i], out smoke[i]); sig = sig * 31 + (skid[i] >> 4) * 16 + (smoke[i] >> 4); }
-            var on = new List<Fx>();
+            for (int i = 0; i < nw; i++) { WheelSkid(c.Wheels[i], out fxSkid[i], out fxSmoke[i]); sig = sig * 31 + (fxSkid[i] >> 4) * 16 + (fxSmoke[i] >> 4); }
+            fxOn.Clear();
             foreach (Fx f in c.Fx)
             {
-                if (!f.On || on.Count >= 40) continue;
-                on.Add(f);
+                if (fxOn.Count >= 40) break;
+                if (!f.On) continue;
+                fxOn.Add(f);
                 sig = sig * 31 + (int)(f.Hash & 0xFFFF) + (int)(f.E != null ? f.E.maxEmission : f.S.emissionRate);
             }
-            if (!(now >= c.FxSendAt || (sig != c.FxSig && now >= c.FxSendAt - 0.15f))) return;
+            if (now < c.FxSendAt && sig == c.FxSig) { fxOn.Clear(); return; }
             c.FxSendAt = now + 0.25f; c.FxSig = sig;
             var w = new NetWriter(Msg.Vehicle).U8(Session.LocalId).U8(c.Net).U8(M_FX).U8(nw);
-            for (int i = 0; i < nw; i++) w.U8(skid[i]).U8(smoke[i]);
-            w.U8(on.Count);
-            foreach (Fx f in on)
+            for (int i = 0; i < nw; i++) w.U8(fxSkid[i]).U8(fxSmoke[i]);
+            w.U8(fxOn.Count);
+            foreach (Fx f in fxOn)
             {
                 float mn = f.E != null ? f.E.minEmission : 0f, mx = f.E != null ? f.E.maxEmission : f.S.emissionRate;
                 w.I32((int)f.Hash).U8(f.E != null ? 1 : 3).F32(Finite(mn) ? mn : 0f).F32(Finite(mx) ? mx : 0f);
             }
+            fxOn.Clear();
             Session.SendAll(w, false);
         }
 
@@ -3234,12 +3246,14 @@ namespace MWCoop
         {
             StarterSystems(c);
             hotCar = c;
-            hotRpm = Mathf.Max(c.Rpm, 700f);
+            float min = c.Dt != null && Finite(c.Dt.minRPM) ? Mathf.Max(c.Dt.minRPM, 600f) : 700f;
+            float max = c.Dt != null && Finite(c.Dt.maxRPM) && c.Dt.maxRPM > min ? c.Dt.maxRPM : Mathf.Max(min, 7000f);
+            hotRpm = min;
             hotAt = Time.realtimeSinceStartup;
             hotUntil = hotAt + 4f;
             // Tout de suite (pas a l'image suivante) : regime nul une seule image, et le Starter (souvent deja en
             // "Running" sur la copie) passait a l'arret.
-            if (c.Dt != null) { c.Dt.enabled = true; c.Dt.rpm = hotRpm; }
+            if (c.Dt != null) { c.Dt.enabled = true; SetEngineRpm(c.Dt, Mathf.Clamp(c.Rpm, min, max)); }
             PlayMakerFSM key = null;
             foreach (PlayMakerFSM f in c.T.GetComponentsInChildren<PlayMakerFSM>(true))
                 if ((f.FsmName == "Use" || f.FsmName == "UseNew") && f.Fsm.GetState("ACC on") != null && f.Fsm.GetState("Motor starting") != null) { key = f; break; }   // ('UseNew' : cle de la SATSUMA, MSC)
@@ -3256,6 +3270,15 @@ namespace MWCoop
                 finally { Replay.Depth--; }
             }
             Log.Info("moteur repris en marche : " + c.Key + " (regime recu " + c.Rpm.ToString("F0") + ", cle " + ks + ")");
+        }
+
+        static void SetEngineRpm(Drivetrain d, float rpm)
+        {
+            // Drivetrain recalcule rpm depuis sa vitesse angulaire au prochain pas de physique.
+            if (fEngineW == null) fEngineW = typeof(Drivetrain).GetField("engineAngularVelo", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            float ratio = d.RPM2angularVelo > 0f && Finite(d.RPM2angularVelo) ? d.RPM2angularVelo : Mathf.PI / 30f;
+            if (fEngineW != null) fEngineW.SetValue(d, rpm * ratio);
+            d.rpm = rpm;
         }
 
         static void HotTick()
@@ -3275,7 +3298,7 @@ namespace MWCoop
                 return;
             }
             c.Dt.enabled = true;
-            if (c.Dt.rpm < hotRpm) c.Dt.rpm = hotRpm;
+            if (c.Dt.rpm < hotRpm) SetEngineRpm(c.Dt, hotRpm);
         }
 
         // Essais : allume les sons moteur de la voiture locale (comme le contact quand le moteur tourne).
@@ -3884,6 +3907,8 @@ namespace MWCoop
             if (rescan && tableSeen && now - lastMissingScan >= 10f) { lastMissingScan = now; nextScan = Mathf.Min(nextScan, now + 0.5f); }
         }
 
+        static readonly float[] receivedSound = new float[28];   // 14 sources, hauteur puis volume
+
         public static void OnMessage(Peer from, NetReader r)
         {
             int who = r.U8();
@@ -3924,11 +3949,11 @@ namespace MWCoop
             Vector3 vel = r.Vec(), ang = r.Vec();
             float rpm = 0f, thr = 0f, steer = 0f, heat = float.NaN;
             int smask = 0;
-            var spitch = new List<float>();
+            int soundCount = 0;
             if (driven)
             {
                 rpm = r.F32(); thr = r.F32(); steer = r.F32(); heat = r.F32(); if (heat <= NoHeat + 1f) heat = float.NaN; smask = r.U16();
-                for (int i = 0; i < 14; i++) if ((smask & (1 << i)) != 0) { spitch.Add(r.F32()); spitch.Add(r.F32()); }
+                for (int i = 0; i < 14; i++) if ((smask & (1 << i)) != 0) { receivedSound[soundCount++] = r.F32(); receivedSound[soundCount++] = r.F32(); }
             }
             Vector3 dhead = mode == 1 && r.More ? r.Vec() : Vector3.zero;
             float ts = r.More ? r.F32() : -1f;
@@ -3944,13 +3969,12 @@ namespace MWCoop
                 if (now0 >= nanLogAt) { nanLogAt = now0 + 5f; Log.Warn("voitures : etat non fini ou aberrant recu de #" + who + " (numero " + idx + ", regime " + rpm + ", position " + pos + ", vitesse " + vel.magnitude.ToString("F0") + ") : ignore"); }
                 return;
             }
-            for (int i = 0; i < spitch.Count; i++) if (!Finite(spitch[i])) spitch[i] = 1f;
             if (Session.IsHost)
             {
                 var fw = new NetWriter(Msg.Vehicle).U8(who).U8(idx).U8(mode).Vec(pos).Quat(rot).Vec(vel).Vec(ang);
                 // (chaleur absente = NaN ici, NoHeat sur le reseau : relayee en NaN, le message entier etait rejete par les autres
                 // invites -- le HAYOSIKO d'un invite restait a l'arret chez l'autre, son conducteur « roulait dans les airs », 20/10)
-                if (driven) { fw.F32(rpm).F32(thr).F32(steer).F32(float.IsNaN(heat) ? NoHeat : heat).U16(smask); foreach (float v in spitch) fw.F32(v); if (mode == 1) fw.Vec(dhead); }
+                if (driven) { fw.F32(rpm).F32(thr).F32(steer).F32(float.IsNaN(heat) ? NoHeat : heat).U16(smask); for (int i = 0; i < soundCount; i++) fw.F32(receivedSound[i]); if (mode == 1) fw.Vec(dhead); }
                 // (rapport relaye apres l'heure : heure -1 si elle manquait, lue comme absente)
                 if (ts >= 0f || gear != 255) fw.F32(ts >= 0f ? ts : -1f);
                 if (gear != 255) fw.U8(gear);
@@ -3959,6 +3983,8 @@ namespace MWCoop
             if (!scanned) return;
             Car c = ByNet(idx);
             if (c == null || c.Body == null) { if (driven) Missing(idx, true); return; }
+            // Un ancien paquet ne reprend pas la voiture apres que le conducteur l'a rendue.
+            if (ts >= 0f && c.TsFrom == who && ts < c.Ts) return;
             if (c.Index == LocalDriving) { if (mode == 1) DoubleDriver(c, who); return; }   // je la conduis : je garde la main (sauf double conducteur perdu)
             // (voiture gardee ici sans conducteur, reclamee par la voiture de #who qui la touche : cedee -- dossier #24)
             if (Kept(c) && mode == 2 && c.Index != LocalDriving && ClaimedBy(c, who))
@@ -3981,28 +4007,27 @@ namespace MWCoop
                 if (ts >= 0f && who >= 0 && who < clockOff.Length)
                 {
                     // Ecart d'horloge avec l'emetteur : le plus petit vu (meilleur trajet), relache lentement vers le haut
-                    // (derive des horloges, latence qui monte pour de bon). Paquet plus vieux que le dernier : pose ignoree.
+                    // (derive des horloges, latence qui monte pour de bon).
                     float off = c.LastRemote - ts;
                     if (!clockSet[who] || off < clockOff[who]) { clockOff[who] = off; clockSet[who] = true; }
                     else clockOff[who] += (off - clockOff[who]) * 0.02f;
-                    if (c.TsFrom == who && ts <= c.Ts) goto skipPose;
                     c.Ts = ts; c.TsFrom = who;
                 }
                 else c.TsFrom = -1;
                 c.Pos = pos; c.Rot = rot; c.Vel = vel; c.AngVel = ang;
-                skipPose:
                 c.Rpm = rpm; c.Throttle = thr; c.Steer = steer; c.SoundMask = smask & 0x3FFF; c.RemoteHeat = heat;
                 c.RemoteGear = gear == 255 ? -1 : gear;
                 c.HornRemote = (smask & 0x4000) != 0;
                 c.RemoteRunning = (smask & 0x8000) != 0;
-                for (int i = 0, k = 0; i < c.SoundObjs.Length && i < 16; i++)
-                    if ((smask & (1 << i)) != 0 && k + 1 < spitch.Count) { c.SoundPitch[i] = spitch[k]; c.SoundVol[i] = spitch[k + 1]; k += 2; }
+                for (int i = 0, k = 0; i < c.SoundObjs.Length && i < 14; i++)
+                    if ((smask & (1 << i)) != 0 && k + 1 < soundCount) { c.SoundPitch[i] = receivedSound[k]; c.SoundVol[i] = receivedSound[k + 1]; k += 2; }
                 return;
             }
             // Sans conducteur : recalage si la voiture locale a derive (> 1 m ou > 10 degres).
             // (pose « garee » en retard d'un tiers alors qu'un autre la conduit ici : ignoree -- sinon la copie redevenait
             // physique une image et sautait ; relecture du 15/10)
             if (Remote(c, Time.realtimeSinceStartup) && c.RemoteBy != who) return;
+            if (ts >= 0f) { c.Ts = ts; c.TsFrom = who; }
             if (c.RemoteBy == who) { c.RemoteBy = -1; c.RemoteDriver = -1; }
             c.Vel = vel; c.AngVel = ang;
             Transform t = c.Body.transform;

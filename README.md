@@ -5,7 +5,7 @@
 <h3 align="center">Co-op mod for My Winter Car &amp; My Summer Car</h3>
 
 <p align="center">
-  <a href="https://github.com/Parricidium/MWCoop/releases"><img src="https://img.shields.io/github/v/release/Parricidium/MWCoop?include_prereleases&label=Download&style=for-the-badge" alt="Download"></a>
+  <a href="https://github.com/DeR5x/MWCoop/releases"><img src="https://img.shields.io/github/v/release/DeR5x/MWCoop?include_prereleases&label=Download&style=for-the-badge" alt="Download"></a>
   <a href="https://parricidium.github.io/MWCoop/"><img src="https://img.shields.io/badge/Website-My%20Seasons%20Car-bfe6fb?style=for-the-badge" alt="Website"></a>
   <a href="https://ko-fi.com/parricidium"><img src="https://img.shields.io/badge/Support-Ko--fi-ff5e5b?style=for-the-badge&logo=kofi&logoColor=white" alt="Ko-fi"></a>
 </p>
@@ -163,10 +163,9 @@ tour for every new button.
 
 ## Download and install
 
-1. Open the game folder (Steam: right-click *My Winter Car* > *Manage* > *Browse local files*).
-2. Copy everything from the [latest release](https://github.com/Parricidium/MWCoop/releases) zip next to
-   `mywintercar.exe`: `version.dll`, `MWCoop.exe` and the `MWCoop` folder.
-3. Start `MWCoop.exe`. When a new version is out, an **UPDATE** button shows up under the logo: one click.
+1. Download and extract `MWCoop-Launcher-*.zip` from the [releases page](https://github.com/DeR5x/MWCoop/releases).
+2. Start `MWCoop.exe`, then select **MWC** or **MSC**. The launcher downloads the mod for the selected game.
+3. Click **UPDATE** under the logo when a new version is available.
 
 No other loader is needed. From a Steam install, the launcher starts the game from a copy in
 `%LOCALAPPDATA%\MWCoop\My Winter Car` (same data, linked folders): Steam would otherwise load Windows' `version.dll`
@@ -382,10 +381,9 @@ triches, l'écran d'attente des invités et l'écran de mort ; tout existe aussi
 
 ## Installation
 
-1. Ouvrez le dossier du jeu (Steam : clic droit sur *My Winter Car* > *Gérer* > *Parcourir les fichiers locaux*).
-2. Copiez-y tout le contenu du zip de la [dernière version](https://github.com/Parricidium/MWCoop/releases), à côté de
-   `mywintercar.exe` : `version.dll`, `MWCoop.exe` et le dossier `MWCoop`.
-3. Lancez `MWCoop.exe`. Quand une nouvelle version sort, un bouton **METTRE À JOUR** apparaît sous le logo : un clic.
+1. Téléchargez et extrayez `MWCoop-Launcher-*.zip` depuis la [page des versions](https://github.com/DeR5x/MWCoop/releases).
+2. Lancez `MWCoop.exe`, puis sélectionnez **MWC** ou **MSC**. Le lanceur télécharge le mod correspondant au jeu sélectionné.
+3. Cliquez sur **METTRE À JOUR** sous le logo quand une nouvelle version est disponible.
 
 Aucun autre chargeur n'est nécessaire. Depuis une installation Steam, le lanceur démarre le jeu depuis une copie dans
 `%LOCALAPPDATA%\MWCoop\My Winter Car` (mêmes données, dossiers liés) : sinon Steam fait charger la `version.dll` de

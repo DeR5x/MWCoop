@@ -2068,7 +2068,8 @@ namespace MWCoop
             if (pee == null || pv == null) return;
             Transform r = Root.transform;
             pee.transform.position = pv.position + r.forward * 0.17f - r.up * 0.03f;
-            pee.transform.rotation = r.rotation * Quaternion.Euler(15f, 0f, 0f) * peeLocal;
+            float pitch = Mathf.Clamp(Player.State.Pitch, -80f, 80f);
+            pee.transform.rotation = r.rotation * Quaternion.Euler(pitch + 15f, 0f, 0f) * peeLocal;
         }
 
         // Essais (Gestures.Test) : ce que montre l'avatar.

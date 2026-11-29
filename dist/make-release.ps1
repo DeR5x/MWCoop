@@ -34,7 +34,7 @@ if ($Nightly -ne ($Version -match 'nightly')) { throw "-Nightly va avec une vers
 if ($Version -notmatch '^\d+\.\d+\.\d+(-nightly\.\d+)?$') { throw "version attendue : X.Y.Z (ou X.Y.Z-nightly.N)" }
 if ($SansAnnonce -and ($Ping -or $Merci -or $Image)) { throw "-SansAnnonce : -Ping, -Merci et -Image ne servent qu'a l'annonce Discord" }
 $root = Split-Path $PSScriptRoot
-$repo = 'Parricidium/MWCoop'
+$repo = 'DeR5x/MWCoop'
 $kLastGlobal = '1.15.0'
 $prefix = @{ tout = 'v'; mwc = 'mwc-'; msc = 'msc-'; lanceur = 'lanceur-'; outils = 'outils-' }[$Jeu]
 $tag = "$prefix$Version"
@@ -66,9 +66,6 @@ if ($Publier) {
     # (fichiers non suivis ignores, sauf sous src\ et launcher\, qui seraient compiles dans le paquet)
     $nonSuivis = @(git -C $root ls-files --others --exclude-standard -- src launcher)
     if ($nonSuivis.Count -gt 0) { throw "fichiers non suivis compiles dans le paquet : $($nonSuivis -join ', ')" }
-    # Lien du bouton Discord (fichier local ignore par git, jamais sur GitHub) : sans lui, le lanceur ouvre GitHub (JD, 29/10 :
-    # lanceur-1.16.x compiles depuis un worktree qui ne l'avait pas).
-    if ($Jeu -in 'lanceur', 'tout' -and -not (Test-Path "$root\launcher\discord.local.h")) { throw "launcher\discord.local.h absent : le bouton Discord ouvrirait GitHub (copie-le depuis le depot principal)" }
     gh release view $tag --repo $repo 2>&1 | Out-Null
     if ($LASTEXITCODE -eq 0) { throw "la release $tag existe deja sur GitHub" }
     "Releases GitHub (les 8 dernieres) :"
@@ -141,6 +138,12 @@ try {
         Zip $stage $pkg
         $assets += $pkg
         $hashFiles += @($pkg, "$stage\MWCoop.exe")
+        if (-not $Nightly) {
+            $bootstrap = "$PSScriptRoot\out\MWCoop-Launcher-$Version.zip"
+            Copy-Item $pkg $bootstrap -Force
+            $assets += $bootstrap
+            $hashFiles += $bootstrap
+        }
     }
     if ($Jeu -in 'tout', 'outils') {
         # Editeur de carte (editor\, demande de JD du 20/10) : EditeurCarte-<version>.editeur (un zip sous un autre nom). Le
@@ -283,8 +286,8 @@ $head = (GitDo @('rev-parse', 'HEAD')).Trim()
 $nf = [System.IO.Path]::GetTempFileName()
 [System.IO.File]::WriteAllText($nf, $Notes, (New-Object System.Text.UTF8Encoding $false))
 $title = "$streamName $Version" + $(if ($Nightly) { ' (Nightly)' } else { '' })
-# (Latest de GitHub : seulement les releases completes -- globale, pont -- que les nouveaux joueurs telechargent)
-$latest = if ($Jeu -eq 'tout' -and -not $Nightly) { '--latest' } else { '--latest=false' }
+# (Latest de GitHub : releases avec le lanceur pour les nouveaux joueurs)
+$latest = if ($Jeu -in 'tout', 'lanceur' -and -not $Nightly) { '--latest' } else { '--latest=false' }
 if ($Nightly) { gh release create $tag @assets --repo $repo --title $title --notes-file $nf --target $head --prerelease $latest }
 else { gh release create $tag @assets --repo $repo --title $title --notes-file $nf --target $head $latest }
 $rc = $LASTEXITCODE
@@ -324,7 +327,9 @@ if (-not $Nightly) {
         try {
             GitDo @('fetch', '-q', 'origin') | Out-Null
             GitDo @('merge', '-q', '--ff-only', 'origin/main') | Out-Null
-            gh api "repos/$repo/releases?per_page=100" | Out-File -FilePath $vj -Encoding utf8
+            $feed = gh api "repos/$repo/releases?per_page=100"
+            if ($LASTEXITCODE -ne 0 -or -not $feed) { throw "liste des releases de $repo indisponible" }
+            $feed | Out-File -FilePath $vj -Encoding utf8
             if (-not (git -C $root status --porcelain -- $vj)) { $pushed = $true; break }
             GitDo @('add', '--', $vj) | Out-Null
             GitDo @('commit', '-q', '-m', "versions.json $tag", '--', $vj) | Out-Null

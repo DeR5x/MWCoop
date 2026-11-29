@@ -6,7 +6,7 @@
 //  - Cherche My Winter Car : le dossier du lanceur, sinon celui retenu dans mwcoop-lanceur.ini, sinon les
 //    bibliotheques Steam (registre + steamapps\libraryfolders.vdf), sinon l'exe choisi par le joueur. Jeu reconnu :
 //    mywintercar.exe + mywintercar_Data\Managed\Assembly-CSharp.dll. Version du jeu : 1re ligne de changelog.txt.
-//  - A chaque lancement : derniere version publiee sur GitHub (Parricidium/MWCoop, pre-versions comprises). Plus
+//  - A chaque lancement : derniere version publiee sur GitHub (DeR5x/MWCoop, pre-versions comprises). Plus
 //    recente que MWCoop\version.txt (ou mod absent) : telechargement du zip, extraction (Unzip, ici meme), copie
 //    dans le dossier du jeu. MWCoop\mwcoop.ini garde les valeurs du joueur (seules les cles nouvelles sont ajoutees) ;
 //    version.txt est copie en dernier. Le lanceur se remplace lui-meme (renomme en .old) puis se relance. Depot sans
@@ -92,7 +92,7 @@ using namespace Gdiplus;
 static int StyledBox(HWND owner, LPCWSTR text, LPCWSTR caption, UINT type);
 #define MessageBoxW(h, t, c, f) StyledBox(h, t, c, f)
 
-static std::wstring g_repo = L"Parricidium/MWCoop";   // (/depot : autre depot, pour tester la mise a jour)
+static std::wstring g_repo = L"DeR5x/MWCoop";   // (/depot : autre depot, pour tester la mise a jour)
 // Le jeu (demande de JD, 19/10 : « un switch MSC et MWC a la place de Legacy et Reworked ») : [Lanceur] JeuChoisi=mwc|msc,
 // change en haut a gauche (sous le numero de version) ; le lanceur se relance sur l'autre jeu. Tout ce qui nomme le jeu
 // passe par GM() ; les textes de T() qui disent My Winter Car / mywintercar sont adaptes a la volee (GameSwap).
@@ -216,6 +216,7 @@ static bool g_modMissing;   // ... et absente : proposer le lancement par Steam 
 static void AfterGameModCheck();   // (serveur.inc)
 static void ModTraceCheck();
 static bool g_steamLaunch;  // partie lancee par Steam (steam://rungameid) : Steam peut mettre du temps a demarrer le jeu
+static bool g_steamLaunchAllowed;
 static std::vector<HWND> g_preWnds;                 // fenetres Unity deja la au lancement (un autre jeu sur ce PC)
 static std::wstring g_launchInfo;
 static int g_lastLaunchMode;                        // mode du dernier lancement (partie en cours : serveur.inc)
@@ -1352,6 +1353,7 @@ static std::wstring CleanNote(const std::wstring &s)
 static std::vector<Note> ParseReleases(const std::string &json)
 {
     std::vector<Note> list;
+    const std::string assetBase = "https://github.com/" + Narrow(g_repo, CP_UTF8) + "/releases/download/";
     for (size_t at = 0;;) {
         size_t p = json.find("\"tag_name\"", at);
         if (p == std::string::npos) break;
@@ -1400,11 +1402,17 @@ static std::vector<Note> ParseReleases(const std::string &json)
             n.en = CleanNote(rest);
             if (n.en.empty()) n.en = n.fr;
         }
+        bool hasAsset = false, hasRepoAsset = false;
         for (size_t k = p; k < end;) {
             size_t u = json.find("\"browser_download_url\"", k);
             if (u == std::string::npos || u >= end) break;
             std::string url = JsonField(json, "browser_download_url", u, end);
             k = u + 20;
+            if (url.empty()) continue;
+            hasAsset = true;
+            // Le manifeste d'un fork et le cache local peuvent encore contenir les paquets de l'ancien depot.
+            if (_strnicmp(url.c_str(), assetBase.c_str(), assetBase.size()) != 0) continue;
+            hasRepoAsset = true;
             // (Nightly : paquet en .nightly, un zip sous un autre nom, que les lanceurs d'avant 0.95.2 ne prennent pas ; editeur de
             // carte : .editeur, a part -- 20/10)
             if (url.size() > 8 && !_stricmp(url.c_str() + url.size() - 8, ".editeur")) { if (n.editor.empty()) n.editor = Widen(url); continue; }
@@ -1425,7 +1433,7 @@ static std::vector<Note> ParseReleases(const std::string &json)
         }
         bool draft = json.find("\"draft\": true", p) < end || json.find("\"draft\":true", p) < end;
         if (json.find("\"prerelease\": true", p) < end || json.find("\"prerelease\":true", p) < end || n.ver.find(L"nightly") != std::wstring::npos) n.pre = true;
-        if (!n.ver.empty() && !draft) list.push_back(n);
+        if (!n.ver.empty() && !draft && (!hasAsset || hasRepoAsset)) list.push_back(n);
         at = end;
     }
     return list;
@@ -1436,6 +1444,16 @@ static std::vector<Note> ParseReleases(const std::string &json)
 // 429 : GitHub limite les demandes par adresse, ce n'est pas une coupure) et erreur WinHTTP, notes au journal du
 // lanceur (retour d'un joueur, 07/10 : « hors ligne » alors que Steam etait connecte).
 static DWORD g_relCode, g_relErr;
+static bool EmptyReleaseFeed(const std::string &json)
+{
+    const char *space = " \t\r\n";
+    size_t start = json.compare(0, 3, "\xEF\xBB\xBF") == 0 ? 3 : 0;
+    size_t open = json.find_first_not_of(space, start);
+    if (open == std::string::npos || json[open] != '[') return false;
+    size_t close = json.find_first_not_of(space, open + 1);
+    return close != std::string::npos && json[close] == ']' && json.find_first_not_of(space, close + 1) == std::string::npos;
+}
+
 static int FetchReleases(std::string &json)
 {
     std::wstring cache = g_gameDir.empty() ? L"" : g_modRoot + L"MWCoop\\notes-maj.json";
@@ -1452,14 +1470,19 @@ static int FetchReleases(std::string &json)
                && HttpGet(L"https://api.github.com/repos/" + g_repo + L"/releases?per_page=100", &json, L"", false, &code);   // (100 : quatre flux depuis 1.15.0)
     g_relCode = code; g_relErr = got ? 0 : g_httpErr;
     LaunchLog("versions sur GitHub : %s (code HTTP %lu, erreur WinHTTP %lu)", got ? "recues" : "pas de reponse", code, g_relErr);
+    if (got && EmptyReleaseFeed(json)) return REL_NONE;
     // Sans l'API (GitHub injoignable, ou sa limite de 60 demandes par heure -- partagee par tous ceux qui passent par un
     // meme miroir) : la meme liste, ecrite par make-release a chaque publication dans dist/versions.json du depot, lue par
     // les miroirs des fichiers (proxys, jsDelivr). (joueurs russes, 21/10)
     if (!got || json.find("\"tag_name\"") == std::string::npos) {
         std::string alt; DWORD c2 = 0;
-        if (HttpGet(L"https://raw.githubusercontent.com/" + g_repo + L"/main/dist/versions.json", &alt, L"", false, &c2) && alt.find("\"tag_name\"") != std::string::npos) {
-            json = alt; got = true; code = 200; g_relCode = 200; g_relErr = 0;
-            LaunchLog("versions : liste dist/versions.json du depot (sans l'API)");
+        if (HttpGet(L"https://raw.githubusercontent.com/" + g_repo + L"/main/dist/versions.json", &alt, L"", false, &c2)) {
+            bool empty = EmptyReleaseFeed(alt);
+            if (empty || alt.find("\"tag_name\"") != std::string::npos) {
+                json.swap(alt); got = true; code = 200; g_relCode = 200; g_relErr = 0;
+                LaunchLog("versions : liste dist/versions.json du depot (sans l'API)");
+                if (empty) return REL_NONE;
+            }
         }
     }
     if (got && json.find("\"tag_name\"") != std::string::npos) {
@@ -1710,7 +1733,7 @@ static std::vector<Note> ChannelNotes(const std::vector<Note> &rel)
 static std::wstring SavesBackupNightly();   // (saves.inc)
 static void SaveCopiesBeforeLaunch(int mode);   // (saves.inc : copie de la partie avant le lancement)
 static void ToolsSeen(const std::vector<Note> &rel);   // (outils.inc : derniere version de l'editeur de carte)
-static void LoaderEnsure(const std::wstring &dir, const char *where);   // (chargeur version.dll du lanceur, plus bas)
+static bool LoaderEnsure(const std::wstring &dir, const char *where);   // (chargeur version.dll du lanceur, plus bas)
 
 // Lanceur : version du flux lanceur- plus recente que ce MWCoop.exe -> proposee (B_UPDLANCEUR) ; rien sinon.
 static void LancSeen(const std::vector<Note> &rel)
@@ -3123,7 +3146,7 @@ static std::wstring DiscordUrlBuild()
     for (unsigned char c : kDiscordCodeX) code += (wchar_t)(c ^ 0x5A);
     return L"https://discord" L".gg/" + code;
 #else
-    return L"https://github.com/Parricidium/MWCoop";
+    return L"https://github.com/" + g_repo;
 #endif
 }
 static const std::wstring g_discordUrl = DiscordUrlBuild();
@@ -4053,17 +4076,18 @@ static std::string VerText(unsigned long long v)
     char b[48]; sprintf_s(b, "%u.%u.%u", (unsigned)(v >> 48), (unsigned)((v >> 32) & 0xFFFF), (unsigned)((v >> 16) & 0xFFFF));
     return b;
 }
-static void LoaderEnsure(const std::wstring &dir, const char *where)
+static bool LoaderEnsure(const std::wstring &dir, const char *where)
 {
     HRSRC r = FindResourceW(NULL, MAKEINTRESOURCEW(5), RT_RCDATA);
     HGLOBAL hg = r ? LoadResource(NULL, r) : NULL;
     const BYTE *ref = hg ? (const BYTE *)LockResource(hg) : NULL;
     DWORD refN = ref ? SizeofResource(NULL, r) : 0;
-    if (!refN || dir.empty()) return;
+    if (dir.empty()) return false;
+    if (!refN) { LaunchLog("chargeur (%s) : ressource du lanceur introuvable", where); return false; }
     std::wstring p = dir + L"version.dll";
     std::vector<unsigned char> cur;
     bool present = FileExists(p);
-    if (present && ReadAll(p, cur) && cur.size() == refN && !memcmp(cur.data(), ref, refN)) return;   // la notre, a jour
+    if (present && ReadAll(p, cur) && cur.size() == refN && !memcmp(cur.data(), ref, refN)) return true;   // la notre, a jour
     wchar_t self[MAX_PATH] = L"";
     GetModuleFileNameW(NULL, self, MAX_PATH);
     unsigned long long mine = ExeVersion(self), theirs = present ? ExeVersion(p) : 0;
@@ -4071,11 +4095,11 @@ static void LoaderEnsure(const std::wstring &dir, const char *where)
     bool ours = internal == L"MWCoopLoader" || (present && cur.size() > 0 && internal.empty() && product.empty() && cur.size() < 400000 && theirs == 0);   // (chargeurs d'avant la 0.59 : sans informations de version)
     std::string what = !present ? "absente" : ours ? "MWCoop " + (theirs ? VerText(theirs) : std::string("sans version")) + " (" + std::to_string(cur.size()) + " octets)"
                                             : "AUTRE PROGRAMME : " + Narrow(product.empty() ? L"(sans nom)" : product, CP_UTF8) + " " + (theirs ? VerText(theirs) : std::string("")) + " (" + std::to_string(cur.size()) + " octets)";
-    if (present && ours && theirs > mine && mine) { LaunchLog("chargeur (%s) : %s, plus recent que ce lanceur (%s) : laisse", where, what.c_str(), VerText(mine).c_str()); return; }
+    if (present && ours && theirs > mine && mine) { LaunchLog("chargeur (%s) : %s, plus recent que ce lanceur (%s) : laisse", where, what.c_str(), VerText(mine).c_str()); return true; }
     if (present && !ours) {
         std::wstring keep = dir + L"version.dll.autre";
         DeleteFileW(keep.c_str());
-        if (!MoveFileExW(p.c_str(), keep.c_str(), MOVEFILE_REPLACE_EXISTING)) { LaunchLog("chargeur (%s) : %s, mise de cote impossible (erreur %lu)", where, what.c_str(), GetLastError()); return; }
+        if (!MoveFileExW(p.c_str(), keep.c_str(), MOVEFILE_REPLACE_EXISTING)) { LaunchLog("chargeur (%s) : %s, mise de cote impossible (erreur %lu)", where, what.c_str(), GetLastError()); return false; }
     }
     // ecrit a cote puis remplace (verrouille par un jeu ouvert : l'ancien renomme .old, comme les mises a jour)
     std::wstring tmp = dir + L"version.dll.mwcoop-tmp";
@@ -4085,10 +4109,11 @@ static void LoaderEnsure(const std::wstring &dir, const char *where)
     if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
     if (ok && !MoveFileExW(tmp.c_str(), p.c_str(), MOVEFILE_REPLACE_EXISTING))
         ok = MoveAside(p) && MoveFileExW(tmp.c_str(), p.c_str(), MOVEFILE_REPLACE_EXISTING);
-    if (!ok) { DWORD e = GetLastError(); DeleteFileW(tmp.c_str()); LaunchLog("chargeur (%s) : %s, remplacement IMPOSSIBLE (erreur %lu)", where, what.c_str(), e); return; }
+    if (!ok) { DWORD e = GetLastError(); DeleteFileW(tmp.c_str()); LaunchLog("chargeur (%s) : %s, remplacement IMPOSSIBLE (erreur %lu)", where, what.c_str(), e); return false; }
     LaunchLog("chargeur (%s) : %s -> remplace par celui du lanceur (%s)%s", where, what.c_str(), VerText(mine).c_str(), present && !ours ? ", l'autre garde en version.dll.autre" : "");
     if (present && !ours)
         SetStatus(K_WARN, T(L"Une version.dll d'un autre programme \u00E9tait dans le dossier du jeu : mise de c\u00F4t\u00E9 (version.dll.autre)", L"A version.dll from another program was in the game folder: set aside (version.dll.autre)"));
+    return FileExists(p);
 }
 
 static int SyncLaunchKind();   // (modsync.inc)
@@ -4221,9 +4246,10 @@ static void Launch(int mode, const char *partie = NULL)
     // jeu de son dossier ; MWCoop y lit lancement.ini. Pas pour l'invite d'un salon avec les mods de l'hote (sa copie), ni
     // hors de Steam. (MSCLoader coupe : pas de -mscloader-disable par ce chemin.)
     CompatCleanAll("lancement");
-    if (ModInGame()) LoaderEnsure(g_gameDir, "dossier du jeu");   // (a part : rien dans le dossier du jeu)
+    bool gameLoaderReady = ModInGame() && LoaderEnsure(g_gameDir, "dossier du jeu");
     const Opt *viaSteam = OptByKey("LancerSteam");
-    g_steamLaunch = viaSteam && OptGet(*viaSteam) && !syncKind && g_exportDir.empty() && !MirrorDir().empty() && ModInGame();   // (a part : Steam lancerait le jeu sans MWCoop)
+    g_steamLaunchAllowed = gameLoaderReady && !syncKind && g_exportDir.empty() && !MirrorDir().empty();
+    g_steamLaunch = g_steamLaunchAllowed && viaSteam && OptGet(*viaSteam);
     // Wine : steam://rungameid passerait par le Steam de Linux, hors du lanceur et sans WINEDLLOVERRIDES (le mod ne se
     // chargerait pas) : le jeu part d'ici. Pour jouer depuis Steam, l'option de lancement Linux (SteamLaunchLine).
     if (g_steamLaunch && IsWine()) { g_steamLaunch = false; LaunchLog("Wine : \"Lancer par Steam\" ignore, le jeu part du lanceur"); }
@@ -4264,7 +4290,7 @@ static void Launch(int mode, const char *partie = NULL)
         if (PrepareGuestCopy(mirror, syncKind == 2) && (!ownMsc || MscOwnApply(mirror, syncKind == 2, true))) { exe = mirror + GM().exe; runDir = mirror; }
         else { LaunchLog("copie de l'invite impossible : le jeu part de son dossier, sans les mods de l'hote"); SetStatus(K_WARN, T(L"Copie de lancement impossible : le jeu part sans les mods de l'h\u00F4te", L"Could not prepare the launch copy: the game starts without the host's mods")); }
     } else if (!mirror.empty()) {
-        if (PrepareMirror(mirror) && (!ownMsc || MscOwnApply(mirror, true, false))) { exe = mirror + GM().exe; runDir = mirror; g_launchedFromCopy = !ownMsc && mirror == MirrorDir(); }
+        if (PrepareMirror(mirror) && (!ownMsc || MscOwnApply(mirror, true, false))) { exe = mirror + GM().exe; runDir = mirror; g_launchedFromCopy = gameLoaderReady && !ownMsc && mirror == MirrorDir(); }
         else { LaunchLog("copie de lancement impossible : le jeu part de son dossier (le mod ou MSCLoader risquent de ne pas se charger)"); SetStatus(K_WARN, T(L"Copie de lancement impossible : le jeu part de son dossier (le mod ou MSCLoader risquent de ne pas se charger)", L"Could not prepare the launch copy: starting from the game folder (the mod or MSCLoader may not load)")); }
     }
     if (mscOff) MscOffInCopy(runDir);
@@ -4274,7 +4300,12 @@ static void Launch(int mode, const char *partie = NULL)
     // reglages sont dans lancement.ini (pas de ligne de commande par ce chemin).
     // Demarre par Steam (vu au demarrage : ses variables, ou le chemin du jeu en argument) ou overlay deja la : le
     // 07/10 l'overlay n'a pas ete vu dans le lanceur demarre par Steam, le jeu est parti de lui et le mod ne s'est pas charge.
-    if (_wcsicmp(runDir.c_str(), g_gameDir.c_str())) LoaderEnsure(runDir, "copie de lancement");
+    bool loaderReady = _wcsicmp(runDir.c_str(), g_gameDir.c_str()) ? LoaderEnsure(runDir, "copie de lancement") : gameLoaderReady;
+    if (!loaderReady) {
+        SetStatus(K_ERR, T(L"Chargeur MWCoop indisponible (version.dll). Consulte les journaux ou utilise Réparer MWCoop.",
+                           L"The MWCoop loader (version.dll) is unavailable. Check the logs or use Repair MWCoop."));
+        return;
+    }
     {   // notre chargeur, la ou le jeu part (absent ou change : antivirus ?)
         auto info = [](const std::wstring &p) -> std::string {
             WIN32_FILE_ATTRIBUTE_DATA a;
@@ -5001,18 +5032,23 @@ static void RepairMWCoop()
 {
     if (g_gameDir.empty()) { SetStatus(K_WARN, T(L"My Winter Car introuvable : choisis le dossier du jeu", L"My Winter Car not found: choose the game folder")); return; }
     CompatCleanAll("reparation");
-    if (ModInGame()) LoaderEnsure(g_gameDir, "reparation");   // (installe a part : pose dans la copie au lancement)
+    bool inGame = ModInGame();
+    bool ok = !inGame || LoaderEnsure(g_gameDir, "reparation");
     bool ownMsc = MscOwn() && MscOwnInstalled() && g_mscOn;
     std::wstring m = ownMsc ? MscCopyDir() : MirrorDir();
-    bool ok = true;
     if (!m.empty()) {
-        ok = PrepareMirror(m) && (!ownMsc || MscOwnApply(m, true, false));
-        if (ok) LoaderEnsure(m, "reparation");
+        bool copyReady = PrepareMirror(m) && (!ownMsc || MscOwnApply(m, true, false)) && LoaderEnsure(m, "reparation copie");
+        ok = ok && copyReady;
+    } else if (!inGame) ok = false;
+    std::wstring guest = GuestCopyDir();
+    if (!guest.empty() && FileExists(guest + GM().exe)) {
+        bool guestReady = LoaderEnsure(guest, "reparation invite");
+        ok = ok && guestReady;
     }
     LaunchLog("reparation : %s (copie %ls)", ok ? "ok" : "ECHEC", m.empty() ? L"aucune" : m.c_str());
     if (ok) SetStatus(K_OK, m.empty() ? T(L"MWCoop réparé : chargeur vérifié dans le dossier du jeu", L"MWCoop repaired: loader checked in the game folder")
                                       : T(L"MWCoop réparé : copie de lancement et chargeur réécrits", L"MWCoop repaired: launch copy and loader rewritten"));
-    else SetStatus(K_ERR, T(L"Réparation incomplète : copie de lancement impossible (voir lanceur.log)", L"Repair incomplete: could not prepare the launch copy (see lanceur.log)"));
+    else SetStatus(K_ERR, T(L"Réparation incomplète : consulte lanceur.log", L"Repair incomplete: see lanceur.log"));
 }
 // Tester ma connexion (Reglages > Co-op > Reseau) : le port UDP et TCP du jeu se laissent ouvrir ici (ou le salon les tient
 // deja), le pare-feu Windows laisse passer le jeu, Steam repond. Pas de test depuis l'exterieur (il faudrait un serveur) :
@@ -7124,7 +7160,7 @@ static void OnButton(int id)
         break;
     case B_LANG: SetLang(g_fr ? L"en" : g_ru ? L"ar" : g_ar ? L"fr" : L"ru"); break;   // FR -> EN -> RU -> AR -> FR
     case B_BUY: ShellOpen(StoreUrl().c_str()); break;
-    case B_GITHUB: ShellOpen(L"https://github.com/Parricidium/MWCoop"); break;
+    case B_GITHUB: ShellOpen(L"https://github.com/" + g_repo); break;
     case B_KOFI: ShellOpen(L"https://ko-fi.com/parricidium"); break;
     case B_DISCORD: ShellOpen(kDiscordUrl); break;
     case B_UPDATE: StartUpdate(true); break;
@@ -8043,10 +8079,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
         g_testSalonLog = argv[3];
         FILE *f = _wfopen(argv[3], L"wb");
         if (f) fclose(f);
-        LoaderEnsure(WithSlash(argv[2]), "essai");
-        TestLog("chargeur : fin");
+        bool ok = LoaderEnsure(WithSlash(argv[2]), "essai");
+        TestLog("chargeur : %s", ok ? "pret" : "indisponible");
         GdiplusShutdown(gtok);
-        return 0;
+        return ok ? 0 : 1;
     }
     // /miroir <dossier du jeu> <copie> <journal> [coupe] : copie de lancement de ce jeu dans ce dossier (essais) ;
     // coupe : MSCLoader coupe (winhttp.dll retire de la copie)

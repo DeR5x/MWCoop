@@ -145,6 +145,7 @@ namespace MWCoop
         {
             if (now < nextCdFind) return;
             nextCdFind = now + 10f;
+            cds.RemoveAll(c => c.A == null || c.Upd == null);
             foreach (Object o in Game.FsmsNamed("Update"))
             {
                 var f = (PlayMakerFSM)o; if (f == null) continue;
@@ -326,6 +327,13 @@ namespace MWCoop
         static void ApplyCd(Cd c, string cd, int idx, float t, bool playing)
         {
             AudioSource a = c.A;
+            // (rang -2 : lecteur eteint chez l'hote, loin de lui -- dossier #26 : il reste a ce joueur, piste en cours non coupee.)
+            if (idx == -2 && LoinHote)
+            {
+                if (!c.Leading) { c.Leading = true; if (c.Muted) GiveBack(c, "eteint chez l'hote (loin)"); }
+                return;
+            }
+            if (c.Leading) { c.Leading = false; Log.Info("radio : lecteur " + c.Name + " de nouveau suivi sur l'hote"); }
             // My Summer Car : les boutons du lecteur de la SATSUMA restent a chacun (Jobs.MscSkip, 22/10) -- l'hote ne sait donc pas qu'un invite
             // a mis un disque, et son « arrete » coupait chaque seconde le lecteur de l'invite : le CD ne marchait jamais chez lui (dossier #6,
             // 27/10). Lecteur de l'hote arrete : celui de l'invite lui est rendu (enchainement local) ; il ne suit l'hote que quand l'hote joue.
@@ -334,14 +342,6 @@ namespace MWCoop
                 if (c.Muted) { c.Muted = false; c.Upd.enabled = true; c.Last = null; Log.Info("radio : lecteur " + c.Name + " rendu a ce joueur (celui de l'hote est arrete)"); }
                 return;
             }
-            // (rang -2 : lecteur eteint chez l'hote, loin de lui -- dossier #26 : il reste a ce joueur, piste en cours non coupee ; l'hote en
-            // recoit l'etat, ReportCds. Allume ici et qui joue : mene d'ici ; sinon rendu au jeu tel quel.)
-            if (idx == -2 && LoinHote)
-            {
-                if (!c.Leading) { c.Leading = true; if (c.Muted) GiveBack(c, "eteint chez l'hote (loin)"); }
-                return;
-            }
-            if (c.Leading) { c.Leading = false; Log.Info("radio : lecteur " + c.Name + " de nouveau suivi sur l'hote"); }
             // (prise en main par l'hote : la position est recalee meme sous le seuil -- le lecteur d'ici, lance avant, gardait ~1 s d'avance)
             bool taken = false;
             if (!c.Muted) { c.Muted = true; taken = true; if (c.Upd.enabled) c.Upd.enabled = false; Log.Info("radio : lecteur " + c.Name + " mene par l'hote (enchainement local coupe)"); }
@@ -897,12 +897,13 @@ namespace MWCoop
             if (cdRoot == null) cdRoot = GameObject.Find("Radio/CD");
             System.Collections.ArrayList l = ArrayListOf(cdRoot, cd);
             if (l == null) return "disque " + cd + " introuvable";
+            bool silent = Config.GetInt("Test", "Muet", 0) != 0;
             for (int k = 0; k < n; k++)
             {
                 int f = 22050, s = (int)(len * f);
                 AudioClip c = AudioClip.Create("essai-" + cd + "-" + k, s, 1, f, false);
                 float[] d = new float[s]; float hz = 220f * (k + 2);
-                for (int i = 0; i < s; i++) d[i] = 0.05f * Mathf.Sin(2f * Mathf.PI * hz * i / f);
+                if (!silent) for (int i = 0; i < s; i++) d[i] = 0.05f * Mathf.Sin(2f * Mathf.PI * hz * i / f);
                 c.SetData(d, 0);
                 l.Add(c);
             }

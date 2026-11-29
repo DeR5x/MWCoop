@@ -17,7 +17,7 @@ between the players of a co-op session**. It is the static class `MWCoop.CoopApi
 | **Mod files** | The host's MSCLoader mods (each DLL, its `Assets/<ID>/` and its settings `Config/Mod Settings/<ID>/`, plus `References/`) are offered to guests by the MWCoop launcher before joining. The host can mark mods as private. |
 | **Mod save data** | MSCLoader's `SaveLoad` data (`Mods.txt`) is sent to guests **with the host's save**: on a guest, `SaveLoad.ReadValue` returns the host's values. |
 | **Saving** | Only the host saves the world. A guest's `Setup.OnSave` still runs, but writes into the guest's MWCoop profile, which is replaced by the host's save at the next session. |
-| **Game objects** | Vanilla things (cars, items, doors, time, weather, shops...) are synced by MWCoop. Objects your mod spawns are **not**: use the API below. |
+| **Game objects** | MWCoop syncs vanilla objects. Register your mod's objects with `SyncObject` to share their movement. |
 
 ## Getting the API without a hard dependency
 
@@ -38,7 +38,7 @@ Or reference `MWCoop.dll` directly (simpler, but your mod then needs MWCoop inst
 
 | Member | Description |
 |---|---|
-| `const int Version` | API version (4). Raised when members are added. |
+| `const int Version` | API version (6). Raised when members are added. |
 | `const int MaxReliableBytes` | Largest reliable payload: 64 KB (split into packets and rebuilt for you). |
 | `const int MaxUnreliableBytes` | Largest unreliable payload: 1000 bytes (one packet). |
 | `string GameName` | "My Winter Car" or "My Summer Car" (since 1.1.0). |
@@ -64,6 +64,9 @@ Or reference `MWCoop.dll` directly (simpler, but your mod then needs MWCoop inst
 | `string[] F10Cars()` | **v4.** Cars of the F10 menu installed here (the VAZ-2108 and the add-on cars), as `"id|name"`. Empty when the VAZ-2108 add-on is off. |
 | `bool ShowF10Car(int carId, Vector3 position, float yaw)` | **v4.** Takes the local player's F10 car `carId` and puts it at `position` (0.8 m above the ground), heading `yaw` degrees. The player's current F10 car is moved if it is the same model, else given back first. Solo and co-op. False when refused (a message is shown). |
 | `int AddCar(string key, string directory, string definition)` | **v5.** Adds a car of your own to the F10 menu, with everything the add-on cars have (doors, belts, gauges, lights, wipers, handbrake, seats, co-op sync). Call it while your mod loads. `directory`: the car files in MWCoop's add-on format; `definition`: `name=value` lines (`base`, `nom`, `tete`, `moteur`, `puissance`, `couple`, `masse`, `rapports`, `transmission`...). Every player of a session needs the same cars. Returns the car number, -1 when refused (reason in MWCoop's log). |
+| `bool SyncObject(GameObject go, string key)` | **v6.** Registers an object with a `Rigidbody` on that object. Use the same stable key on every peer, for example `MyMod.Delivery.Box.42`. Keys must be nonempty and at most 256 UTF-8 bytes. Returns `false` if the key or object is already paired with a different live object or key. |
+
+Call `SyncObject` on Unity's main thread as soon as your mod spawns each object, including on late joiners. MWCoop shares its movement through the same system as loose vanilla items. The mod that owns the object handles spawning, destruction, and save data. Register each replacement instance when it spawns.
 
 Notes:
 

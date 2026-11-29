@@ -92,7 +92,7 @@ static void RunTick()
     g_srv.clear();
     CrashCheck();
     if (g_crashT) SetStatus(K_WARN, T(L"Arrêt brutal du jeu : voir les journaux", L"The game stopped abruptly: see the logs"));
-    else SetStatus(K_NORMAL, T(L"Partie terminée · %s", L"Game over · %s"), ModLabel().c_str());
+    else if (!g_modMissing) SetStatus(K_NORMAL, T(L"Partie terminée · %s", L"Game over · %s"), ModLabel().c_str());
     LaunchLog("jeu ferme : retour au menu (arret brutal %d)", (int)(g_crashT != 0));
     CompatCleanAll("jeu ferme");   // (Windows en ajoute un apres un plantage a la fermeture)
     AfterGameModCheck();
@@ -150,7 +150,7 @@ static void AfterGameModCheck()
         SetStatus(K_WARN, T(L"MWCoop ne s'est pas charg\u00E9 depuis la copie de lancement : relance ta partie, elle partira du dossier du jeu",
                             L"MWCoop did not load from the launch copy: start your game again, it will now start from the game folder"));
     }
-    if (g_modMissing && vs && !OptGet(*vs) && !MirrorDir().empty() && !IsWine()) {   // (Wine : jamais par Steam, cf. LaunchGame)
+    if (g_modMissing && g_steamLaunchAllowed && vs && !OptGet(*vs) && !IsWine()) {   // (copie invite / installation a part : Steam ne peut pas servir de secours)
         g_modMissing = false;
         int r = MessageBoxW(g_wnd, T(L"MWCoop ne s'est pas charg\u00E9 dans le jeu.\n\nChez certains joueurs, il ne se charge que si le jeu est lanc\u00E9 par Steam (comme son bouton JOUER).\n\nActiver \u00AB Lancer le jeu par Steam \u00BB (R\u00E9glages > Jeu) et relancer ta partie ?",
                                      L"MWCoop did not load in the game.\n\nFor some players it only loads when the game is started through Steam (like its PLAY button).\n\nTurn on \"Start the game through Steam\" (Settings > Game) and start your game again?"),

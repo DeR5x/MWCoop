@@ -669,12 +669,27 @@ namespace MWCoop
         static float nextWeekCheck;
         static readonly string[] WeekInts = { "NMBR1", "NMBR2", "PriceInt", "Index", "IndexAudio", "TireType" };
         static readonly string[] WeekStrs = { "NMBR1s", "NMBR2s", "Phonenumber", "PriceS" };
+
+        internal static void SendWeekSnapshot(Peer peer)
+        {
+            if (!PlayerSync.InGame || Config.GetInt("Coop", "SemaineMagazine", 1) == 0) return;
+            if (!resolved) Resolve();
+            if (numbers == null) return;
+            var listings = new List<Transform>();
+            for (int i = 0; i < numbers.childCount; i++)
+            {
+                Transform c = numbers.GetChild(i);
+                if (c.name.Length >= 7 && IsDigits(c.name) && Game.FsmOn(c.gameObject, "Generate") != null) listings.Add(c);
+            }
+            SendWeek(listings, peer);
+        }
+
         static void WeekStep(float now)
         {
             if (!Session.IsHost || numbers == null || now < nextWeekCheck || Config.GetInt("Coop", "SemaineMagazine", 1) == 0) return;
             nextWeekCheck = now + 1f;
             bool first = weekSent.Count == 0;
-            var changed = new List<Transform>();
+            List<Transform> changed = null;
             for (int i = 0; i < numbers.childCount; i++)
             {
                 Transform c = numbers.GetChild(i);
@@ -682,9 +697,19 @@ namespace MWCoop
                 string key = ListingKey(c.gameObject), old;
                 if (weekSent.TryGetValue(key, out old) && old == c.name) continue;
                 weekSent[key] = c.name;
-                if (!first) changed.Add(c);
+                if (!first && Session.RemoteCount != 0)
+                {
+                    if (changed == null) changed = new List<Transform>();
+                    changed.Add(c);
+                }
             }
-            if (changed.Count == 0 || Session.RemoteCount == 0) return;
+            if (changed == null) return;
+            SendWeek(changed, null);
+            Log.Info("appels : magazine, " + changed.Count + " annonce(s) retiree(s) chez l'hote (nouvelle semaine), envoyee(s) aux invites");
+        }
+
+        static void SendWeek(List<Transform> changed, Peer peer)
+        {
             for (int s = 0; s < changed.Count; s += 12)
             {
                 int n = Mathf.Min(12, changed.Count - s);
@@ -696,9 +721,9 @@ namespace MWCoop
                     foreach (string v in WeekInts) { FsmInt x = g.FsmVariables.FindFsmInt(v); w.I32(x != null ? x.Value : int.MinValue); }
                     foreach (string v in WeekStrs) { FsmString x = g.FsmVariables.FindFsmString(v); w.Str(x != null && x.Value != null ? x.Value : ""); }
                 }
-                Session.SendAll(w, true);
+                if (peer == null) Session.SendAll(w, true);
+                else Session.T.SendReliable(peer, w.ToArray());
             }
-            Log.Info("appels : magazine, " + changed.Count + " annonce(s) retiree(s) chez l'hote (nouvelle semaine), envoyee(s) aux invites");
         }
 
         static void OnWeek(NetReader r)

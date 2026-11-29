@@ -231,7 +231,8 @@ namespace MWCoop
                 if (f.hideFlags != HideFlags.None || seen.Contains(f) || SkipFsm.Contains(f.FsmName)) continue;
                 Transform t = f.transform;
                 string root = Game.RootName(t);
-                if (root == "GUI" || root == "PLAYER" || t.name.StartsWith("CapTrigger") || Game.Msc && root == "HUMANS") continue;   // (MSC : HUMANS/.../Obstacle.WaterLevel)
+                if (root == "GUI" || t.name.StartsWith("CapTrigger") || Game.Msc && root == "HUMANS") continue;   // (MSC : HUMANS/.../Obstacle.WaterLevel)
+                if (root == "PLAYER" && !(t.name == "FluidTrigger" && Props.IsWinterFuelCan(t.parent))) continue;
                 // (MSC : compteur de litres des pompes, STORE/LOD/Pumps/*/Functions/Trigger*::Use.Fuel -- ce que le pompiste doit a la caisse,
                 // a lui seul ; suivi comme une valeur commune, l'un payait l'essence de l'autre, ou la remise a zero d'un paiement effacait
                 // le plein de l'autre en cours)
@@ -386,17 +387,18 @@ namespace MWCoop
                     x.Auth = v; x.HasAuth = true;   // (la notre fait foi : reprise telle quelle si l'autorite passe a un autre)
                     if (now < x.NextSend) continue;
                 }
-                else if (NotOurs(x, v) || (x.Contested && !Session.IsHost) || now < x.NextSend)
+                else
                 {
                     bool notOurs = NotOurs(x, v) || (x.Contested && !Session.IsHost);
-                    if (notOurs && Fill(x) && v > x.Last) { x.Pending += v - x.Last; x.Last = v; continue; }   // rempli ici : en ajout
-                    // Consommation d'ici sur une valeur qui n'est pas a nous (voiture garee : autorite a l'hote ; menee par un autre) :
-                    // remise a la derniere valeur recue. Avant, elle restait plus basse ici jusqu'au prochain changement chez l'autre
-                    // (batterie a 110,6 chez l'invite, 119,2 chez l'hote, essai 27/10). Pas un remplissage en cours d'envoi.
-                    if (notOurs && x.HasAuth && !x.Septic && x.Var != null && x.Pending <= 0.02f && !Fill(x) && Mathf.Abs(v - x.Auth) > 0.005f + 0.001f * Mathf.Abs(v))
-                    { SetVal(x, x.Auth); x.Last = Val(x); continue; }
-                    if (now >= x.NextSend) x.Last = v;   // derive locale ignoree
-                    continue;
+                    if (notOurs || now < x.NextSend)
+                    {
+                        if (notOurs && Fill(x) && v > x.Last) { x.Pending += v - x.Last; x.Last = v; continue; }   // rempli ici : en ajout
+                        // Corrige la consommation locale d'une voiture menee ailleurs, sauf un remplissage en cours.
+                        if (notOurs && x.HasAuth && x.Var != null && x.Pending <= 0.02f && !Fill(x) && Mathf.Abs(v - x.Auth) > 0.005f + 0.001f * Mathf.Abs(v))
+                        { SetVal(x, x.Auth); x.Last = Val(x); continue; }
+                        if (now >= x.NextSend) x.Last = v;   // derive locale ignoree
+                        continue;
+                    }
                 }
                 x.Last = v;
                 x.NextSend = now + 1f;

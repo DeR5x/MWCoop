@@ -17,7 +17,15 @@ namespace MWCoop
     public static class CoopApi
     {
         /// <summary>API version: raised when something is added. Check it if you use a newer member.</summary>
-        public const int Version = 5;
+        public const int Version = 6;
+
+        /// <summary>Registers an existing rigidbody for co-op object sync. Call on each player's game after
+        /// spawning the same object, with a stable key prefixed by your mod ID.</summary>
+        public static bool SyncObject(GameObject go, string key)
+        {
+            if (go == null || string.IsNullOrEmpty(key) || System.Text.Encoding.UTF8.GetByteCount(key) > 256) return false;
+            return Props.SyncModObject(go, key);
+        }
 
         /// <summary>Largest payload of <see cref="Send"/> (reliable; it is split in packets and rebuilt on the other side).</summary>
         public const int MaxReliableBytes = 64 * 1024;

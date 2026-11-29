@@ -74,6 +74,8 @@ namespace MWCoop
         static float nextStored, nextOut;
         static readonly Dictionary<string, Rigidbody> storedHere = new Dictionary<string, Rigidbody>();   // ranges ici : ressortis ?
         static readonly Dictionary<Rigidbody, Prop> byBody = new Dictionary<Rigidbody, Prop>();
+        const string ApiObjectPrefix = "w:mod:api:";
+        static readonly Dictionary<string, Rigidbody> modBodies = new Dictionary<string, Rigidbody>();
         static PlayMakerFSM hand;
         static Prop held;
         static readonly List<Prop> settling = new List<Prop>();
@@ -91,6 +93,7 @@ namespace MWCoop
             if (Game.Msc) { WorldRoots.Add("ITEMS"); WorldRoots.Add("STORE"); }   // (My Summer Car : outils et bidons sous ITEMS, magasin STORE)
             props.Clear(); byBody.Clear(); settling.Clear(); worldKeys.Clear(); worldLogged = false; stored.Clear(); storedBy.Clear(); storedHere.Clear();
             ridingIn.Clear(); ridingOut.Clear(); vanished.Clear(); unknown.Clear();
+            RefreshModBodies();
             dupKeys.Clear(); dupLogged.Clear(); censusPass = 0; hzStep = 0; hzLog = 0f;
             hand = null; held = null;
             nextScan = PlayerSync.InGame ? Time.realtimeSinceStartup + 10f : -1;
@@ -175,6 +178,13 @@ namespace MWCoop
         // Cle du monde deja prise pour cet objet (releve du chargement), sans en calculer une (PartsMsc : piece tenue en main).
         public static string KnownWorldKey(GameObject go) { string k; return go != null && worldKeys.TryGetValue(go, out k) ? k : null; }
 
+        internal static bool IsWinterFuelCan(Transform t)
+        {
+            if (Game.Msc || t == null || (t.name != "gasoline(itemx)" && t.name != "diesel(itemx)")) return false;
+            string root = t.root.name;
+            return t.parent == null || root == "EQUIPMENTS" || root == "PLAYER";
+        }
+
         // Corps sans ID hors des racines du monde : vaut-il une cle par son chemin ? (voir WorldRoots)
         static bool LooseCandidate(Rigidbody rb, Transform t, string rootName)
         {
@@ -211,6 +221,8 @@ namespace MWCoop
             // chez chaque joueur (WorldFsms.SkipObjects), chacun a et poste la sienne -- partagee, celle de l'un
             // n'etait plus postee chez l'autre (Calls.CheckEnvelope) et sa demande d'allocation de la semaine perdue.
             string tn = t.name;
+            // Les deux bidons d'origine gardent la cle d'EQUIPMENTS apres leur premier changement de parent.
+            if (k == null && IsWinterFuelCan(t)) k = "w:EQUIPMENTS/" + tn + "#0";
             if (k == null && tn == Calls.PartsEnvelope) k = "w:enveloppe:" + tn;
             // CD sorti de son boitier (ou d'un lecteur) : 'Remove part' le detache de PivotCD et lui rend un corps,
             // hors de toute racine du monde. Cle fixe par son nom de disque (Data.ThisCD : CD1, CD2...).
@@ -386,6 +398,7 @@ namespace MWCoop
                 if (p.Hidden && p.Body != null && !Destroyed(p.Body)) byBody[p.Body] = p;   // cache ici (range par un autre) : garde
                 else p.Body = null;
             }
+            RefreshModBodies();
             // [Test] JournalSansId=1 : au premier releve, puis une fois encore 60 s plus tard (zones chargees entre-temps), la liste
             // des corps sans ID refuses et, par racine, combien de corps ont un ID, une cle par chemin, ou sont refuses.
             bool census = Config.GetInt("Test", "JournalSansId", 0) != 0 && (censusPass == 0 || (censusPass == 1 && now >= censusAgain));
@@ -396,8 +409,10 @@ namespace MWCoop
             NanGuard.SetBodies(allBodies);
             foreach (Rigidbody rb in allBodies)
             {
+                Prop registered;
+                if (byBody.TryGetValue(rb, out registered) && registered.Id.StartsWith(ApiObjectPrefix, System.StringComparison.Ordinal)) continue;
                 string rn = Game.RootName(rb.transform);
-                if (rn == "PLAYER" && rb.transform.parent.name != "ItemPivot") continue;
+                if (rn == "PLAYER" && (rb.transform.parent == null || rb.transform.parent.name != "ItemPivot") && !IsWinterFuelCan(rb.transform)) continue;
                 if (Garage.Owns(rb)) continue;   // levage d'un cric (corps rajoute par le jeu) : Garage, pas Props (recalage de l'hote sinon)
                 string bagKey = SleepingBags.KeyOf(rb) ?? Kauppa.KeyOf(rb) ?? Kauppa.ItemKeyOf(rb);   // (sacs de couchage de MWCoop, sacs de courses de la boutique)
                 PlayMakerFSM use = null;
@@ -465,6 +480,57 @@ namespace MWCoop
             if (rb == null) return;
             worldKeys[go] = id;
             Register(rb, id, null);
+        }
+
+        internal static bool SyncModObject(GameObject go, string key)
+        {
+            Rigidbody rb = go.GetComponent<Rigidbody>();
+            if (rb == null) return false;
+            string id = ApiObjectPrefix + key;
+            Rigidbody existing;
+            if (modBodies.TryGetValue(id, out existing) && existing != null) return existing == rb;
+            Prop old;
+            byBody.TryGetValue(rb, out old);
+            if (old != null && old.Id.StartsWith(ApiObjectPrefix, System.StringComparison.Ordinal)) return false;
+            if (!ReferenceEquals(existing, null)) ForgetModBody(id);
+            if (old != null)
+            {
+                props.Remove(old.Id);
+                old.Id = id;
+                old.Use = null;   // le mod gere lui-meme la disparition de son objet
+                props[id] = old;
+            }
+            modBodies[id] = rb;
+            Register(rb, id, null);
+            return true;
+        }
+
+        static readonly List<string> deadModBodies = new List<string>();
+        static void RefreshModBodies()
+        {
+            foreach (KeyValuePair<string, Rigidbody> binding in modBodies)
+                if (binding.Value == null) deadModBodies.Add(binding.Key);
+                else Register(binding.Value, binding.Key, null);
+            foreach (string id in deadModBodies)
+            {
+                modBodies.Remove(id);
+                ForgetModBody(id);
+            }
+            deadModBodies.Clear();
+        }
+
+        static void ForgetModBody(string id)
+        {
+            Prop p;
+            if (!props.TryGetValue(id, out p)) return;
+            Unride(p);
+            settling.Remove(p);
+            if (held == p) held = null;
+            if (!ReferenceEquals(p.Body, null)) byBody.Remove(p.Body);
+            props.Remove(id);
+            stored.Remove(id);
+            storedBy.Remove(id);
+            storedHere.Remove(id);
         }
 
         // Objet tout juste cree (Consume, a sa creation) : suivi tout de suite, sans attendre le releve.
@@ -1379,7 +1445,8 @@ namespace MWCoop
             }
             Prop p;
             float now = Time.realtimeSinceStartup, until;
-            if ((!props.TryGetValue(id, out p) || p.Body == null) && now - lastForced > 1f && !(unknown.TryGetValue(id, out until) && now < until))
+            if ((!props.TryGetValue(id, out p) || p.Body == null) && !id.StartsWith(ApiObjectPrefix, System.StringComparison.Ordinal)
+                && now - lastForced > 1f && !(unknown.TryGetValue(id, out until) && now < until))
             {
                 lastForced = now;   // objet tout neuf (achat...) : nouveau passage
                 Scan();
